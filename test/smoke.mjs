@@ -13,17 +13,11 @@ import vm from "node:vm";
 
 import { pathToFileURL } from "node:url";
 
-const cordisEntry = join(
-	process.env.USERPROFILE ?? process.env.HOME ?? "",
-	".dsh",
-	"profiles",
-	"node_modules",
-	"@deepseek-ai",
-	"cordis",
-	"lib",
-	"index.js"
-);
-const { Context } = await import(pathToFileURL(cordisEntry).href);
+const dshNodeModules = join(process.env.USERPROFILE ?? process.env.HOME ?? "", ".dsh", "profiles", "node_modules", "@deepseek-ai");
+const { Context, Service } = await import(pathToFileURL(join(dshNodeModules, "cordis", "lib", "index.js")).href);
+const { createScope } = await import(pathToFileURL(join(dshNodeModules, "dsh-scope", "lib", "index.js")).href);
+const { default: SystemPromptService } = await import(pathToFileURL(join(dshNodeModules, "dsh-system-prompt", "lib", "index.js")).href);
+const { default: ToolsService } = await import(pathToFileURL(join(dshNodeModules, "dsh-tools", "lib", "index.js")).href);
 import { assertValidWorkerName, extractMentions, SwarmStore } from "../lib/state.js";
 import { cleanupWorkspace, provisionWorkspace } from "../lib/workspace.js";
 import * as plugin from "../lib/index.js";
@@ -88,7 +82,7 @@ try {
 	const liveAgents = new Map();
 
 	function makeFakeAgent(id, { cwd = repoDir, provider = "newapi", model = "deepseek-v4.1-flash", parentSession } = {}) {
-		const agentScope = ctx.plugin(function fakeAgentScope() {});
+		const agentScope = createScope(ctx, id);
 		const followups = [];
 		const steers = [];
 		const appended = [];
@@ -124,9 +118,15 @@ try {
 		return agent;
 	}
 
-	// Minimal service stubs matching DSH contracts
-	ctx.provide("agents", {
-		get: (id) => liveAgents.get(id),
+	// Use REAL Cordis Service subclasses + REAL SystemPrompt & Tools services so
+	// Cordis v4's strict `cannot get property "..." without inject` guard is fully enforced!
+	class MockAgentsService extends Service {
+		constructor(c) {
+			super(c, "agents");
+		}
+		get(id) {
+			return liveAgents.get(id);
+		}
 		async create(opts) {
 			const child = makeFakeAgent(opts.sessionId, {
 				cwd: opts.meta?.cwd ?? repoDir,
@@ -142,7 +142,7 @@ try {
 					await child._scope.dispose();
 				}
 			};
-		},
+		}
 		async resume(opts) {
 			const child = makeFakeAgent(opts.resumeSessionId, {
 				cwd: repoDir,
@@ -159,55 +159,62 @@ try {
 				}
 			};
 		}
-	});
-	ctx.provide("tools", {
-		register(def) {
-			registeredTools.set(def.name, def);
-			return () => registeredTools.delete(def.name);
+	}
+	class MockCommandsService extends Service {
+		constructor(c) {
+			super(c, "commands");
 		}
-	});
-	ctx.provide("commands", {
 		register(def) {
 			registeredCommands.set(def.name, def);
 			return () => registeredCommands.delete(def.name);
 		}
-	});
-	ctx.provide("systemPrompt", {
-		getContextOrder: () => 120,
-		getSectionOrder: () => 0,
-		context: () => () => {},
-		section(sec) {
-			promptSections.push(sec);
-			return () => {};
+	}
+	class MockLlmService extends Service {
+		constructor(c) {
+			super(c, "llm");
 		}
-	});
-	ctx.provide("llm", {
-		listProviders: () => [{ id: "newapi", name: "magpie" }],
-		listModels: async () => [
-			{ id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" },
-			{ id: "gemini-4-neon", name: "Gemini 4 Neon" }
-		],
-		resolveCallConfig: async (cfg) => cfg
-	});
-	ctx.provide("webServer", {
+		listProviders() {
+			return [{ id: "newapi", name: "magpie" }];
+		}
+		async listModels() {
+			return [
+				{ id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" },
+				{ id: "gemini-4-neon", name: "Gemini 4 Neon" }
+			];
+		}
+		async resolveCallConfig(cfg) {
+			return cfg;
+		}
+	}
+	class MockWebServerService extends Service {
+		constructor(c) {
+			super(c, "webServer");
+		}
 		register(route) {
 			registeredRoutes.push(route);
 			return () => {};
 		}
-	});
+	}
+
+	ctx.plugin(SystemPromptService, { includeHarnessIdentity: false, includeRuntimeContext: false });
+	ctx.plugin(ToolsService);
+	ctx.plugin(MockAgentsService);
+	ctx.plugin(MockCommandsService);
+	ctx.plugin(MockLlmService);
+	ctx.plugin(MockWebServerService);
 
 	const pluginFiber = ctx.plugin(plugin);
-	await new Promise((r) => setTimeout(r, 20));
+	await new Promise((r) => setTimeout(r, 30));
 
-	assert.ok(registeredTools.has("swarm"), "swarm tool registered");
-	assert.ok(registeredTools.has("swarm_board"), "swarm_board tool registered");
+	assert.ok(ctx.tools.get("swarm"), "real ToolRegistry registered swarm tool");
+	assert.ok(ctx.tools.get("swarm_board"), "real ToolRegistry registered swarm_board tool");
 	assert.ok(registeredCommands.has("swarm"), "/swarm command registered");
 	assert.equal(registeredRoutes.length, 1, "webServer api route registered");
 
 	const coord = makeFakeAgent("root-session-1");
 	const swarmCmd = registeredCommands.get("swarm");
-	const swarmTool = registeredTools.get("swarm");
-	const boardTool = registeredTools.get("swarm_board");
+	const swarmTool = ctx.tools.get("swarm");
+	const boardTool = ctx.tools.get("swarm_board");
 
 	// Guardrail: calling swarm tool before /swarm must fail.
 	await assert.rejects(
@@ -225,9 +232,10 @@ try {
 	assert.equal(startRes.kind, "success");
 	assert.equal(coord._followups.length, 1, "coordinator woken by /swarm <goal>");
 
-	// Coordinator prompt section should now be non-empty for coord
-	const coordPrompt = promptSections[0].text({ agent: coord });
-	assert.match(coordPrompt, /Active Swarm Coordinator Mode/);
+	// Coordinator prompt section should assemble cleanly via REAL SystemPromptService!
+	const assembled = await ctx.systemPrompt.assemble({ agent: coord });
+	const coordSection = assembled.sections.find((s) => s.name === "swarm:coordinator-policy");
+	assert.ok(coordSection && /Active Swarm Coordinator Mode/.test(coordSection.text), "coordinator prompt assembled");
 
 	// Set title & list models
 	const titleOut = await swarmTool.execute(
@@ -322,34 +330,8 @@ try {
 	assert.equal(reloaded.title, "Auth Refactor Swarm");
 	assert.ok(reloaded.board.length >= 4, "board posts persisted");
 
-	// Verify real @deepseek-ai/dsh-tools schema validation accepts both tools
-	const dshToolsEntry = join(
-		process.env.USERPROFILE ?? process.env.HOME ?? "",
-		".dsh",
-		"profiles",
-		"node_modules",
-		"@deepseek-ai",
-		"dsh-tools",
-		"lib",
-		"index.js"
-	);
-	const { default: ToolsService } = await import(pathToFileURL(dshToolsEntry).href);
-	const realCtx = new Context();
-	realCtx.provide("systemPrompt", {
-		tools: () => () => {},
-		section: () => () => {},
-		context: () => () => {},
-		getContextOrder: () => 120,
-		getSectionOrder: () => 0
-	});
-	realCtx.plugin(ToolsService);
-	await new Promise((r) => setTimeout(r, 20));
-	const d1 = realCtx.tools.register(registeredTools.get("swarm"));
-	const d2 = realCtx.tools.register(registeredTools.get("swarm_board"));
-	assert.ok(realCtx.tools.get("swarm"), "real ToolRegistry accepted swarm tool");
-	assert.ok(realCtx.tools.get("swarm_board"), "real ToolRegistry accepted swarm_board tool");
-	// Also test real dsh-tools schema execution path with omitted optional params
-	const realExecRes = await realCtx.tools.execute({
+	// Also verify real dsh-tools schema execution path with omitted optional params
+	const realExecRes = await ctx.tools.execute({
 		callId: "tc-1",
 		name: "swarm",
 		args: { action: "status" },
@@ -357,11 +339,9 @@ try {
 		signal: new AbortController().signal
 	});
 	assert.ok(realExecRes, "real ToolRegistry execute returned result");
-	d1();
-	d2();
 
 	await pluginFiber.dispose();
-	console.log("PASS 3: full Cordis runtime, /swarm command, tools, worktrees, model switch, auth, real dsh-tools schema & persistence");
+	console.log("PASS 3: full strict Cordis v4 runtime, real SystemPrompt, real dsh-tools, /swarm command, worktrees, model switch, auth & persistence");
 
 	// ── 4. Package manifest & DSH installer asset audit ──
 	const pkgJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
