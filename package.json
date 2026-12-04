@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-swarm",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "DeepSeek Harness (DSH) 插件：适配 Antigravity /swarm 机制的多智能体协作编排器（共享消息板 + @mention 零消耗休眠唤醒 + git worktree 隔离 + 动态切模型 + 右侧实时看板）",
   "type": "module",
   "main": "lib/index.js",

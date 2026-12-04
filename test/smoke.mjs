@@ -231,6 +231,9 @@ try {
 	});
 	assert.equal(startRes.kind, "success");
 	assert.equal(coord._followups.length, 1, "coordinator woken by /swarm <goal>");
+	assert.equal(coord._followups[0].source.kind, "swarm-activation", "activation uses producer-owned v4 source kind");
+	assert.equal(coord._followups[0].source.form, "notice", "activation collapses into a notice row instead of user bubble");
+	assert.ok(coord._followups[0].source.summary, "activation notice carries a summary");
 
 	// Coordinator prompt section should assemble cleanly via REAL SystemPromptService!
 	const assembled = await ctx.systemPrompt.assemble({ agent: coord });
@@ -279,6 +282,20 @@ try {
 	const [w1, w2] = allAgents;
 	assert.equal(w1._followups.length, 1, "coder-1 received initial brief");
 	assert.equal(w2._followups.length, 1, "coder-2 received initial brief");
+	// Verify format v4 producer-owned source kind on worker deliveries (never "plugin"!)
+	for (const msg of [...coord._followups, ...w1._followups, ...w2._followups]) {
+		assert.ok(msg.source && typeof msg.source.kind === "string" && msg.source.kind.length > 0 && msg.source.kind !== "plugin", `format v4 requires producer-owned source.kind, got ${JSON.stringify(msg.source)}`);
+	}
+	// Verify real Desktop format v4 validator accepts our messages when present
+	const v4ModPath = "D:\\DeepSeek Harness\\resources\\app\\dsh\\node_modules\\@deepseek-ai\\dsh-session-format-v3-to-v4\\lib\\index.js";
+	if (existsSync(v4ModPath)) {
+		const v4Mod = await import(pathToFileURL(v4ModPath).href);
+		if (typeof v4Mod.assertV4MessageSources === "function") {
+			for (const msg of [...coord._followups, ...w1._followups, ...w2._followups]) {
+				v4Mod.assertV4MessageSources({ type: "user/message", data: msg });
+			}
+		}
+	}
 
 	// Mention ONLY coder-1 on the board -> coder-1 wakes, coder-2 stays asleep!
 	const postOut = await boardTool.execute(
