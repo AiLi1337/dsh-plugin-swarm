@@ -1,0 +1,7 @@
+# dsh-plugin-swarm — profile bundle patch.
+#
+# Install into a dsh profile (desktop or web) and add "dsh-plugin-swarm"
+# to dsh.profile.bundles in that profile's package.json.
+- insert:
+    - id: dsh-plugin-swarm
+      name: dsh-plugin-swarm

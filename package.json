@@ -1,0 +1,58 @@
+{
+  "name": "dsh-plugin-swarm",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness (DSH) 插件：适配 Antigravity /swarm 机制的多智能体协作编排器（共享消息板 + @mention 零消耗休眠唤醒 + git worktree 隔离 + 动态切模型 + 右侧实时看板）",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "locale",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node test/smoke.mjs"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "dsh",
+    "deepseek-harness",
+    "swarm",
+    "multi-agent",
+    "cordis"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AiLi1337/dsh-plugin-swarm.git"
+  },
+  "homepage": "https://github.com/AiLi1337/dsh-plugin-swarm#readme",
+  "bugs": {
+    "url": "https://github.com/AiLi1337/dsh-plugin-swarm/issues"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
+    }
+  }
+}

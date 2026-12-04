@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Swarm Multi-Agent Orchestrator",
+    "description": "Adapts Antigravity's /swarm multi-agent collaboration model to DeepSeek Harness: /swarm slash command, shared message board with @mention zero-cost sleep/wakeup, git worktree/clone workspace isolation, per-worker model pinning & live switching, and a live right-sidebar Swarm Board."
+  }
+}
