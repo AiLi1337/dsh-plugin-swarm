@@ -319,6 +319,17 @@ try {
 	);
 	assert.match(swOut, /newapi\/deepseek-v4.1-flash/);
 
+	// Test automatic model fallback on Insufficient Balance error!
+	const beforeFallbackFollowups = w2._followups.length;
+	w2.ctx.emit("agent/error", { agent: w2, turn: 1, step: 1, error: new Error("Insufficient Balance") });
+	await new Promise((r) => setTimeout(r, 30));
+	assert.equal(w2._followups.length, beforeFallbackFollowups + 1, "coder-2 auto-woken after balance fallback");
+	const statusAfterFallback = await swarmTool.execute(
+		{ action: "status" },
+		{ agent: coord, signal: new AbortController().signal }
+	);
+	assert.match(statusAfterFallback, /coder-2.*newapi\/deepseek-v4\.1-flash/, "coder-2 auto-switched to coordinator working model");
+
 	// Kill coder-1 and verify workspace removed
 	const w1Cwd = w1.session.header.cwd;
 	assert.ok(existsSync(w1Cwd), "coder-1 worktree exists before kill");
