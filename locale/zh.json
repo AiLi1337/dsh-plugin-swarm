@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Swarm 多智能体协作",
-    "description": "在 DeepSeek Harness 中提供类 Antigravity /swarm 的多智能体协作能力：支持 /swarm 命令启动 Coordinator、公共消息板与 @mention 零消耗休眠唤醒、git worktree/clone 并发工作区隔离、按角色分模型与动态切模型，并在右侧栏提供实时 Swarm 看板。"
+    "description": "完整复刻 Antigravity /swarm 体验：实时展示每个成员的运行阶段、流式思考内容与工具调用详情，提供概览/分组/视觉时间线、顶部状态岛、原生侧栏对话跳转、频道化共享消息板、@mention 零消耗唤醒与 git worktree 并发隔离。"
   }
 }
