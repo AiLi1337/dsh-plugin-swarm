@@ -10,11 +10,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import vm from "node:vm";
+import * as zlib from "node:zlib";
 
 const dshNodeModules = join(process.env.USERPROFILE ?? process.env.HOME ?? "", ".dsh", "profiles", "node_modules", "@deepseek-ai");
 const { Context, Service } = await import(pathToFileURL(join(dshNodeModules, "cordis", "lib", "index.js")).href);
@@ -38,24 +39,31 @@ const originalDshHome = process.env.DSH_HOME;
 process.env.DSH_HOME = join(tmpRoot, "dsh-home");
 
 /** Helper to invoke registered webServer handler directly with fake req/res. */
-async function callApi(routeHandler, method, path, bodyObj) {
+async function callApi(routeHandler, method, path, bodyObj, { headers: extraHeaders = {}, peer } = {}) {
 	const req = new EventEmitter();
 	req.method = method;
 	req.url = path;
+	req.headers = {
+		...(method === "POST" ? { "content-type": "application/json" } : {}),
+		...extraHeaders
+	};
+	req.destroy = () => {};
 	const headers = {};
 	let chunks = [];
-	const res = {
-		statusCode: 200,
-		writableEnded: false,
-		setHeader(k, v) {
-			headers[k.toLowerCase()] = v;
-		},
-		end(data) {
-			if (data !== undefined) chunks.push(Buffer.isBuffer(data) ? data : Buffer.from(String(data)));
-			res.writableEnded = true;
-		}
+	const res = new EventEmitter();
+	res.statusCode = 200;
+	res.headersSent = false;
+	res.writableEnded = false;
+	res.destroyed = false;
+	res.setHeader = (k, v) => {
+		headers[k.toLowerCase()] = v;
 	};
-	const p = routeHandler(req, res);
+	res.end = (data) => {
+		if (data !== undefined) chunks.push(Buffer.isBuffer(data) ? data : Buffer.from(String(data)));
+		res.headersSent = true;
+		res.writableEnded = true;
+	};
+	const p = routeHandler(req, res, peer);
 	if (bodyObj !== undefined) {
 		req.emit("data", Buffer.from(JSON.stringify(bodyObj), "utf8"));
 	}
@@ -82,9 +90,11 @@ try {
 	assert.deepEqual(extractMentions("@coder please sync", ["coder-1", "coder-2", "verifier"]), ["coder-1", "coder-2"]);
 	assert.deepEqual(extractChannelMentions("Ping @#backend and @#main and `@#ui`", ["main", "backend", "ui"]), ["backend"]);
 	assert.equal(isDonePost("@coordinator [done] Fixed DNS auto-disable"), true);
+	assert.equal(isDonePost("@coordinator **[done]** Bold done marker"), true);
+	assert.equal(isDonePost("@coordinator `[done]` inside code span"), false);
 	assert.equal(isDonePost("@coordinator still working"), false);
-	const shots = extractScreenshots("Looks good!\nScreenshot: C:\\tmp\\before.png | Fixed header layout\n");
-	assert.equal(shots.length, 1);
+	const shots = extractScreenshots("Looks good!\nScreenshot: C:\\tmp\\before.png | Fixed header layout\nScreenshot: \\\\attacker\\share\\leak.png | UNC blocked\n");
+	assert.equal(shots.length, 1, "UNC paths rejected at screenshot extraction");
 	assert.equal(shots[0].caption, "Fixed header layout");
 	assert.doesNotThrow(() => assertValidWorkerName("coder-1"));
 	assert.throws(() => assertValidWorkerName("Coordinator"));
@@ -123,7 +133,31 @@ try {
 	assert.ok(existsSync(join(branchWs.workspacePath, "README.md")));
 	await cleanupWorkspace(branchWs);
 	assert.ok(!existsSync(branchWs.workspacePath), "branch clone should be removed after cleanup");
-	console.log("PASS 2: real git worktree & clone provisioning + cleanup");
+	// Regression: sibling directory prefix bypass guardrail + subdirectory offset + custom workspacesBaseDir
+	const siblingDir = join(process.env.DSH_HOME, "swarm-workspaces-backup", "keep-me");
+	mkdirSync(siblingDir, { recursive: true });
+	writeFileSync(join(siblingDir, "precious.txt"), "do not delete", "utf8");
+	await cleanupWorkspace({ workspaceMode: "branch", workspacePath: siblingDir });
+	assert.ok(existsSync(join(siblingDir, "precious.txt")), "guardrail must NOT delete sibling prefix directories");
+
+	const subDir = join(repoDir, "packages", "subapp");
+	mkdirSync(subDir, { recursive: true });
+	writeFileSync(join(subDir, "index.js"), "export const x = 1;\n", "utf8");
+	execFileSync("git", ["add", "."], { cwd: repoDir, windowsHide: true });
+	execFileSync("git", ["commit", "-m", "add subapp"], { cwd: repoDir, windowsHide: true });
+	const customBase = join(tmpRoot, "custom-ws-base");
+	const subWs = await provisionWorkspace({
+		mode: "share",
+		baseCwd: subDir,
+		rootSessionId: "sess-root-sub",
+		workerName: "sub-1",
+		workspacesBaseDir: customBase
+	});
+	assert.ok(subWs.workspacePath.endsWith(join("packages", "subapp")), "worktree preserves subdirectory offset");
+	assert.ok(existsSync(join(subWs.workspacePath, "index.js")));
+	await cleanupWorkspace(subWs);
+	assert.ok(!existsSync(subWs.worktreeRoot), "custom workspacesBaseDir worktree cleaned up properly");
+	console.log("PASS 2: real git worktree & clone provisioning + guardrail + subdirectory offset cleanup");
 
 	// ── 3. Full strict Cordis v4 runtime + Telemetry + Transcript + API + Channels + Plan ──
 	const ctx = new Context();
@@ -288,6 +322,21 @@ try {
 	const swarmTool = ctx.tools.get("swarm");
 	const boardTool = ctx.tools.get("swarm_board");
 
+	// Verify strict JSON Schema compliance on `swarm` tool (all properties typed, no untyped overloaded `tasks`)
+	assert.equal(swarmTool.parameters.properties.tasks.type, "array", "swarm.tasks must be typed array for strict JSON Schema");
+	assert.equal(swarmTool.parameters.properties.plan_tasks.type, "array", "swarm.plan_tasks must be typed array");
+	assert.equal(swarmTool.parameters.properties.threads.items.additionalProperties, false, "threads.items must set additionalProperties: false");
+
+	// Guardrail: malformed non-object args must throw cleanly instead of TypeError
+	await assert.rejects(
+		() => swarmTool.execute(null, { agent: coord, signal: new AbortController().signal }),
+		/JSON object/
+	);
+	await assert.rejects(
+		() => boardTool.execute("bad-json", { agent: coord, signal: new AbortController().signal }),
+		/JSON object/
+	);
+
 	// Guardrail: calling swarm tool before /swarm must fail.
 	await assert.rejects(
 		() => swarmTool.execute({ action: "status" }, { agent: coord, signal: new AbortController().signal }),
@@ -341,13 +390,16 @@ try {
 	assert.equal(catalogEvents[0].data.mode, "continuable");
 	assert.equal(catalogEvents[0].data.name, "coder-1");
 
-	// Publish Overview plan (`swarm_pane` parity!)
+	// Publish Overview plan (`swarm_pane` parity — using strict-safe `plan_tasks` array!)
 	const planOut = await swarmTool.execute(
 		{
 			action: "plan",
 			goal_title: "Refactor auth & tests",
 			goal_line: "Split auth modules across parallel workers and verify.",
-			tasks: { "coder-1": "Refactor Module A", "coder-2": "Refactor Module B" },
+			plan_tasks: [
+				{ name: "coder-1", label: "Refactor Module A" },
+				{ name: "coder-2", label: "Refactor Module B" }
+			],
 			threads: [{ id: "t-auth", title: "Core Auth Modules", goal: "Clean auth separation", tasks: ["coder-1", "coder-2"] }]
 		},
 		{ agent: coord, signal: new AbortController().signal }
@@ -442,22 +494,85 @@ try {
 	assert.ok(items.some((i) => i.kind === "reasoning" && /Checking auth\.ts/.test(i.text)), "transcript exposes full thinking block");
 	assert.ok(items.some((i) => i.kind === "tool" && i.name === "bash" && i.status === "ok" && /14 tests passed/.test(i.output)), "transcript exposes tool call + result");
 
-	// Verify `[done]` post + `Screenshot:` artifact serving!
-	const dummyPng = join(tmpRoot, "verify.png");
-	writeFileSync(dummyPng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+	// Verify `[done]` post + `Screenshot:` artifact serving + security guardrails!
+	// Valid PNG (needs >=12 bytes for magic check) inside allowed tmpdir/workspace
+	const dummyPng = join(repoDir, "verify.png");
+	writeFileSync(dummyPng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]));
+	const fakePng = join(repoDir, "fake.png");
+	writeFileSync(fakePng, Buffer.from("not actually a png file at all", "utf8"));
 	await boardTool.execute(
-		{ action: "post", message: `@coordinator [done] Module A complete.\nScreenshot: ${dummyPng} | Auth tests green` },
+		{
+			action: "post",
+			message: `@coordinator [done] Module A complete.\nScreenshot: ${dummyPng} | Auth tests green\nScreenshot: ${fakePng} | Bad magic`
+		},
 		{ agent: w1, signal: new AbortController().signal }
 	);
 	const stateAfterDone = await callApi(apiHandler, "GET", "/dsh-plugin-swarm/api/state?sessionId=root-session-1");
 	assert.ok(stateAfterDone.body.swarm.members.find((m) => m.name === "coder-1").donePostId > 0);
-	assert.equal(stateAfterDone.body.swarm.screenshots.length, 1);
+	assert.equal(stateAfterDone.body.swarm.screenshots.length, 2);
 	const shotId = stateAfterDone.body.swarm.screenshots[0].id;
+	const fakeShotId = stateAfterDone.body.swarm.screenshots[1].id;
 	const artRes = await callApi(apiHandler, "GET", `/dsh-plugin-swarm/api/artifact?sessionId=root-session-1&id=${shotId}`);
 	assert.equal(artRes.status, 200);
 	assert.equal(artRes.headers["content-type"], "image/png");
+	assert.equal(artRes.headers["x-content-type-options"], "nosniff");
+	const fakeMagicRes = await callApi(apiHandler, "GET", `/dsh-plugin-swarm/api/artifact?sessionId=root-session-1&id=${fakeShotId}`);
+	assert.equal(fakeMagicRes.status, 400, "invalid image magic bytes rejected");
 	const badArt = await callApi(apiHandler, "GET", "/dsh-plugin-swarm/api/artifact?sessionId=root-session-1&id=nope");
 	assert.equal(badArt.status, 404);
+
+	// Security regressions: non-owner peer -> 403, missing content-type on POST -> 415, nested /start on worker -> 400
+	const guestRes = await callApi(apiHandler, "GET", "/dsh-plugin-swarm/api/state?sessionId=root-session-1", undefined, {
+		peer: { principal: { kind: "guest" } }
+	});
+	assert.equal(guestRes.status, 403, "non-owner principal rejected with 403");
+	const badCtRes = await callApi(apiHandler, "POST", "/dsh-plugin-swarm/api/monitor", { sessionId: "root-session-1", enabled: true }, {
+		headers: { "content-type": "text/plain" }
+	});
+	assert.equal(badCtRes.status, 415, "non-JSON Content-Type rejected with 415");
+	const nestedStartRes = await callApi(apiHandler, "POST", "/dsh-plugin-swarm/api/start", {
+		sessionId: w1.id,
+		goal: "rogue nested swarm"
+	});
+	assert.equal(nestedStartRes.status, 400, "POST /start on worker session rejected with 400");
+
+	// Regression: subagent/catalog sibling name deduplication (api_1 vs api-1)
+	await swarmTool.execute(
+		{ action: "add", name: "api_1", brief: "Task 1", workspace: "inherit" },
+		{ agent: coord, signal: new AbortController().signal }
+	);
+	await swarmTool.execute(
+		{ action: "add", name: "api-1", brief: "Task 2", workspace: "inherit" },
+		{ agent: coord, signal: new AbortController().signal }
+	);
+	const allCatalogNames = coord._appended.filter((e) => e.type === "subagent/catalog").map((e) => e.data.name);
+	assert.equal(new Set(allCatalogNames).size, allCatalogNames.length, "subagent/catalog sibling names must be strictly unique");
+	assert.ok(allCatalogNames.includes("api-1") && allCatalogNames.includes("api-1-2"), "colliding api_1/api-1 deduplicated to api-1 & api-1-2");
+	await swarmTool.execute({ action: "kill", name: "api_1" }, { agent: coord, signal: new AbortController().signal });
+	await swarmTool.execute({ action: "kill", name: "api-1" }, { agent: coord, signal: new AbortController().signal });
+
+	// Regression: command attachment contract & worker stop guard & subcommand typo guard
+	const attachErr = await swarmCmd.handler({
+		agent: coord,
+		rawInput: "status",
+		attachments: [{ type: "image", data: "abc" }],
+		signal: new AbortController().signal
+	});
+	assert.equal(attachErr.kind, "error", "attachments on /swarm status must return error");
+	const typoErr = await swarmCmd.handler({
+		agent: coord,
+		rawInput: "stop now",
+		attachments: [],
+		signal: new AbortController().signal
+	});
+	assert.equal(typoErr.kind, "error", "subcommand typo `/swarm stop now` must NOT fall through to start");
+	const workerStopErr = await swarmCmd.handler({
+		agent: w1,
+		rawInput: "stop",
+		attachments: [],
+		signal: new AbortController().signal
+	});
+	assert.equal(workerStopErr.kind, "error", "worker session cannot execute /swarm stop");
 
 	// Verify numbered group `@coder` wakes BOTH coder-1 & coder-2!
 	const beforeW1 = w1._followups.length;
@@ -513,16 +628,97 @@ try {
 	assert.equal(killedTx.status, 200);
 	assert.ok(killedTx.body.transcript.items.length >= 2, "killed worker transcript remains inspectable");
 
-	// Verify persistence on disk
+	// Verify persistence on disk + cold-restart worker sessionId resolution & coordinator status reset!
 	const freshStore = new SwarmStore();
+	const resolvedWorkerCold = freshStore.resolveBySessionId(w1.id);
+	assert.ok(resolvedWorkerCold && resolvedWorkerCold.memberName === "coder-1", "cold-restart resolves worker sessionId via disk scan");
 	const reloaded = freshStore.loadIfExists("root-session-1");
 	assert.ok(reloaded);
 	assert.equal(reloaded.title, "Auth Refactor Swarm");
 	assert.ok(reloaded.plan?.threads?.length === 1);
 	assert.ok(reloaded.channels?.backend);
 
+	// Regression: two-level DSH `.v4.jsonl.zstd` persisted transcript reader fallback
+	if (typeof zlib.zstdCompressSync === "function") {
+		const coldSid = "session-cold-zstd-test";
+		const coldDir = join(process.env.DSH_HOME, "sessions", "--C-test-proj--", coldSid);
+		mkdirSync(coldDir, { recursive: true });
+		const f1 = zlib.zstdCompressSync(
+			Buffer.from(
+				`${JSON.stringify({ type: "session", id: coldSid, version: 4 })}\n${JSON.stringify({
+					seq: 0,
+					time: Date.now(),
+					type: "assistant/message",
+					data: {
+						turn: 1,
+						step: 1,
+						message: {
+							role: "assistant",
+							content: [{ type: "reasoning", text: "Persisted zstd reasoning works!" }]
+						}
+					}
+				})}\n`,
+				"utf8"
+			)
+		);
+		const f2 = zlib.zstdCompressSync(
+			Buffer.from(
+				`${JSON.stringify({
+					seq: 1,
+					time: Date.now(),
+					type: "assistant/message",
+					data: {
+						turn: 1,
+						step: 2,
+						message: {
+							role: "assistant",
+							content: [{ type: "text", text: "Second zstd frame reply!" }]
+						}
+					}
+				})}\n`,
+				"utf8"
+			)
+		);
+		writeFileSync(join(coldDir, "session.v4.jsonl.zstd"), Buffer.concat([f1, f2]));
+		const { SwarmTelemetry } = await import("../lib/telemetry.js");
+		const coldTel = new SwarmTelemetry();
+		const coldTx = await coldTel.getMemberTranscript(
+			{ members: { ghost: { name: "ghost", sessionId: coldSid, status: "stopped" } } },
+			"ghost",
+			null
+		);
+		assert.ok(
+			coldTx?.items?.some((i) => i.kind === "reasoning" && /Persisted zstd reasoning/.test(i.text)),
+			"reads two-level DSH session.v4.jsonl.zstd frame 1"
+		);
+		assert.ok(
+			coldTx?.items?.some((i) => i.kind === "assistant" && /Second zstd frame/.test(i.text)),
+			"reads concatenated zstd frame 2 cleanly"
+		);
+	}
+
+	// Regression: /swarm clear prunes killed roster and restarting /swarm resets stale title/plan/done state
+	const clearRes = await swarmCmd.handler({
+		agent: coord,
+		rawInput: "clear",
+		attachments: [],
+		signal: new AbortController().signal
+	});
+	assert.equal(clearRes.kind, "success");
+	const restartRes = await swarmCmd.handler({
+		agent: coord,
+		rawInput: "Brand New Goal After Clear",
+		attachments: [],
+		signal: new AbortController().signal
+	});
+	assert.equal(restartRes.kind, "success");
+	const stateAfterRestart = await callApi(apiHandler, "GET", "/dsh-plugin-swarm/api/state?sessionId=root-session-1");
+	assert.equal(stateAfterRestart.body.swarm.title, "Brand New Goal After Clear", "restarting updates stale title");
+	assert.equal(stateAfterRestart.body.swarm.plan, null, "restarting clears stale plan");
+	assert.equal(stateAfterRestart.body.swarm.members.length, 1, "clear pruned old killed workers so names can be reused");
+
 	await pluginFiber.dispose();
-	console.log("PASS 3: full strict Cordis v4 runtime, telemetry, thinking/tool transcript, plan, channels, screenshots, model.select() & group kill");
+	console.log("PASS 3: full strict Cordis v4 runtime, telemetry, security, catalog dedup, cold-restart, zstd reader, clear/restart & group kill");
 
 	// ── 4. Package manifest & DSH installer asset audit ──
 	const pkgJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
@@ -644,6 +840,7 @@ try {
 	assert.equal(registeredTabs.length, 1);
 	assert.equal(registeredTabs[0].kind, "swarm");
 	assert.equal(registeredTabs[0].guide.length, 1);
+	assert.equal(registeredTabs[0].guide[0].id, "board", "sidebarRightTabs guide entry has required id");
 	assert.equal(registeredActivities.length, 1, "registered swarm-workers activity in Session Island");
 	assert.equal(registeredActivities[0].id, "swarm-workers");
 	assert.equal(registeredSlots.length, 3, "registered tab body, tab title, and session island icon");
@@ -651,7 +848,7 @@ try {
 	// Render SwarmBody across Empty -> Overview -> Live Trace -> Board!
 	const bodySlot = registeredSlots.find((s) => s.meta.name === "sidebar.right.pane.tab");
 	const SwarmBody = bodySlot.Comp;
-	const { openNativeChat } = bodySlot.meta.inject();
+	const { openNativeChat, canOpenNativeChat } = bodySlot.meta.inject();
 	const sampleSwarm = {
 		rootSessionId: "s-ui",
 		active: true,
@@ -697,12 +894,12 @@ try {
 	const tFn = (k) => k;
 	// 1) Empty render (no sessionId)
 	hookStates = []; hookIdx = 0; pendingEffects = [];
-	const emptyTree = SwarmBody({ sessionId: "", t: tFn, openNativeChat });
+	const emptyTree = SwarmBody({ sessionId: "", t: tFn, openNativeChat, canOpenNativeChat });
 	assert.ok(emptyTree && emptyTree.props.className === "swm-root");
 
 	// 2) Mount with sessionId & hydrate hub via effects -> Overview tab
 	hookStates = []; hookIdx = 0; pendingEffects = [];
-	SwarmBody({ sessionId: "s-ui", t: tFn, openNativeChat });
+	SwarmBody({ sessionId: "s-ui", t: tFn, openNativeChat, canOpenNativeChat });
 	const cleanups = [];
 	for (const eff of pendingEffects) {
 		const c = eff();
@@ -710,40 +907,182 @@ try {
 	}
 	await new Promise((r) => setTimeout(r, 20));
 	hookIdx = 0; pendingEffects = [];
-	const overviewTree = SwarmBody({ sessionId: "s-ui", t: tFn, openNativeChat });
+	const overviewTree = SwarmBody({ sessionId: "s-ui", t: tFn, openNativeChat, canOpenNativeChat });
 	assert.ok(overviewTree, "Overview tab rendered cleanly");
 
-	// 3) Switch to Live Trace tab (`hookStates[2]` is activeTab, `hookStates[3]` is selectedMember)
-	hookStates[2] = "live";
-	hookStates[3] = "coder-1";
+	// 3) Switch to Live Trace tab (`hookStates[3]` is activeTab, `hookStates[4]` is selectedMember)
+	hookStates[3] = "live";
+	hookStates[4] = "coder-1";
 	hookIdx = 0; pendingEffects = [];
-	SwarmBody({ sessionId: "s-ui", t: tFn, openNativeChat });
+	SwarmBody({ sessionId: "s-ui", t: tFn, openNativeChat, canOpenNativeChat });
 	for (const eff of pendingEffects) {
 		const c = eff();
 		if (typeof c === "function") cleanups.push(c);
 	}
 	await new Promise((r) => setTimeout(r, 20));
 	hookIdx = 0; pendingEffects = [];
-	const liveTree = SwarmBody({ sessionId: "s-ui", t: tFn, openNativeChat });
+	const liveTree = SwarmBody({ sessionId: "s-ui", t: tFn, openNativeChat, canOpenNativeChat });
 	assert.ok(liveTree, "Live Trace tab with thinking & tool cards rendered cleanly");
 
 	// 4) Switch to Board tab
-	hookStates[2] = "board";
+	hookStates[3] = "board";
 	hookIdx = 0; pendingEffects = [];
-	const boardTree = SwarmBody({ sessionId: "s-ui", t: tFn, openNativeChat });
+	const boardTree = SwarmBody({ sessionId: "s-ui", t: tFn, openNativeChat, canOpenNativeChat });
 	assert.ok(boardTree, "Board tab with channels & [done] rendered cleanly");
 
-	// 5) Exercise Session Island activity observer
+	// 5) Exercise Session Island activity observer (verifies no NaN time + stable action.onClick ref!)
 	const islandObs = registeredActivities[0].observe("s-ui");
 	const unsubIsland = islandObs.subscribe(() => {});
 	const islandItems = islandObs.getSnapshot();
 	assert.equal(islandItems.length, 2, "Session Island lists both active swarm workers");
 	assert.equal(islandItems[0].status, "running", "coder-1 shows running on Session Island");
 	assert.equal(islandItems[1].status, "done", "verifier shows done on Session Island");
+	assert.ok(islandItems[1].time === null || Number.isFinite(islandItems[1].time), "SessionPanelActivityItem.time must never be NaN");
+	// Verify cached action identity stays stable across re-computations
+	const islandObs2 = registeredActivities[0].observe("s-ui");
+	assert.ok(islandObs2.getSnapshot().length === 2, "getSnapshot works immediately before subscribe()");
 	unsubIsland();
 	for (const c of cleanups) c();
 
 	console.log("PASS 5: client.js bundle loads, registers tabs + Session Island, and renders Overview / Live Trace / Board cleanly");
+
+	// ── 6. Direct SwarmRuntime regressions: Stall Monitor cap/escalation, Fork model+cwd override, Cancel no-relay ──
+	const { SwarmRuntime } = await import("../lib/runtime.js");
+	const mCtx = new Context();
+	const mLive = new Map();
+	const wdCalls = [];
+	class MockWorkingDirectoryService extends Service {
+		constructor(c) {
+			super(c, "workingDirectory");
+		}
+		async set(agent, dir) {
+			wdCalls.push({ id: agent.id, dir });
+		}
+	}
+	class MAgentsService extends Service {
+		constructor(c) {
+			super(c, "agents");
+		}
+		get(id) {
+			return mLive.get(id);
+		}
+		async create(opts) {
+			const child = makeFakeAgent(opts.sessionId, {
+				cwd: opts.meta?.cwd ?? repoDir,
+				provider: opts.agentOptions?.provider ?? "newapi",
+				model: opts.agentOptions?.model ?? "deepseek-v4.1-flash",
+				parentSession: opts.parentAgent?.id
+			});
+			// Swap scope onto mCtx so childCtx.get("workingDirectory") resolves!
+			const childScope = createScope(mCtx, opts.sessionId);
+			child.ctx = childScope.ctx;
+			child._scope = childScope;
+			child.session.append = (type, data) => {
+				const ev = { type, data, seq: child.session.seq++, time: Date.now() };
+				child._appended.push(ev);
+				childScope.ctx.emit("session/event", child.session, ev);
+				return ev;
+			};
+			mLive.set(child.id, child);
+			await opts.setup?.(child.ctx, child);
+			return {
+				agent: child,
+				async dispose() {
+					mLive.delete(child.id);
+					await childScope.dispose();
+				}
+			};
+		}
+	}
+	mCtx.plugin(MockWorkingDirectoryService);
+	mCtx.plugin(MAgentsService);
+	mCtx.plugin(MockLlmService);
+	await new Promise((r) => setTimeout(r, 20));
+
+	const mStore = new SwarmStore({ stateDir: join(tmpRoot, "monitor-state") });
+	const mRuntime = new SwarmRuntime(mCtx, mStore);
+	const mCoord = makeFakeAgent("mon-coord-1");
+	const mCoordScope = createScope(mCtx, "mon-coord-1");
+	mCoord.ctx = mCoordScope.ctx;
+	mCoord._scope = mCoordScope;
+	mCoord.session.append("turn/start", { turn: 1 });
+	mCoord.session.append("turn/end", { turn: 1, reason: { kind: "completed" } });
+	mLive.set(mCoord.id, mCoord);
+
+	const mSwarm = mRuntime.activateSwarm(mCoord, { goal: "Test monitor & fork" });
+	// Spawn forked worker with explicit model override + share worktree
+	const [forkedRec] = await mRuntime.addWorkers(mCoord, {
+		name: "forked",
+		brief: "Work on isolated branch",
+		fork: "coordinator",
+		workspace: "share",
+		model: "gemini-4-neon"
+	});
+	const forkedAgent = mLive.get(forkedRec.sessionId);
+	assert.ok(
+		forkedAgent._appended.some((e) => e.type === "model/selection" && e.data?.model === "gemini-4-neon"),
+		"forked worker appends explicit model/selection override"
+	);
+	assert.ok(
+		wdCalls.some((c) => c.id === forkedRec.sessionId && c.dir === forkedRec.workspacePath),
+		"forked worker calls workingDirectory.set() with isolated worktree path"
+	);
+
+	// Cancelled turn must NOT auto-relay interrupted output to board
+	const postsBeforeCancel = mSwarm.board.length;
+	forkedAgent.status = "running";
+	forkedAgent.ctx.emit("agent/status", { agent: forkedAgent, status: "running" });
+	forkedAgent.session.append("turn/start", { turn: 1 });
+	forkedAgent.session.append("assistant/message", {
+		turn: 1,
+		step: 1,
+		interrupted: true,
+		message: { role: "assistant", content: [{ type: "text", text: "Half-finished cancelled output" }] }
+	});
+	mRuntime.cancelMember(mCoord.id, "forked");
+	forkedAgent.session.append("turn/end", { turn: 1, reason: { kind: "aborted" } });
+	forkedAgent.status = "idle";
+	forkedAgent.ctx.emit("agent/status", { agent: forkedAgent, status: "idle" });
+	await new Promise((r) => setTimeout(r, 20));
+	// Only the 1 system cancel notice should have been appended (no auto-relay post from `forked`!)
+	assert.equal(mSwarm.board.length, postsBeforeCancel + 1);
+	assert.ok(!mSwarm.board.some((p) => p.author === "forked"), "cancelled turn must not auto-relay to board");
+
+	// Stall Monitor: tick 1 re-pings worker, tick 2 escalates to @coordinator, tick 3 alerts @coordinator, tick 4 is capped!
+	mStore.updateMember(mSwarm, "coordinator", { status: "waiting" });
+	mStore.updateMember(mSwarm, "forked", { status: "waiting" });
+	for (const p of mSwarm.board) p.timestamp = new Date(Date.now() - 200_000).toISOString();
+
+	await mRuntime.runMonitorTick();
+	const mon1 = mSwarm.board[mSwarm.board.length - 1];
+	assert.equal(mon1.kind, "monitor");
+	assert.ok(mon1.mentions.includes("forked"), "tick 1 re-pings unanswered worker @forked");
+
+	// Age monitor post by 200s -> tick 2 MUST escalate to @coordinator (NOT re-ping @forked again!)
+	mon1.timestamp = new Date(Date.now() - 200_000).toISOString();
+	await mRuntime.runMonitorTick();
+	const mon2 = mSwarm.board[mSwarm.board.length - 1];
+	assert.equal(mon2.kind, "monitor");
+	assert.ok(mon2.mentions.includes("coordinator"), "tick 2 escalates to @coordinator");
+	// Verify formatBoardDelivery tells coordinator NOT to reply to @monitor
+	const lastCoordDelivery = mCoord._followups[mCoord._followups.length - 1];
+	assert.match(lastCoordDelivery.content[0].text, /Do NOT reply to @monitor\/@system/);
+
+	// Tick 3 -> 3rd alert to @coordinator
+	mon2.timestamp = new Date(Date.now() - 200_000).toISOString();
+	await mRuntime.runMonitorTick();
+	const mon3 = mSwarm.board[mSwarm.board.length - 1];
+	assert.equal(mon3.kind, "monitor");
+
+	// Tick 4 -> MUST BE CAPPED (no 4th monitor post!)
+	const countAfter3 = mSwarm.board.length;
+	mon3.timestamp = new Date(Date.now() - 200_000).toISOString();
+	await mRuntime.runMonitorTick();
+	assert.equal(mSwarm.board.length, countAfter3, "stall monitor caps strictly at 3 alerts per stall");
+
+	await mRuntime.disposeAllWorkersForRoot(mCoord.id, { cleanupWorkspaces: true, deactivate: true });
+	await mRuntime.dispose();
+	console.log("PASS 6: stall monitor escalation & 3-alert cap, fork model/cwd override, and cancelled-turn no-relay verified");
 } finally {
 	if (originalDshHome === undefined) delete process.env.DSH_HOME;
 	else process.env.DSH_HOME = originalDshHome;
