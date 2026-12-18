@@ -162,6 +162,7 @@ try {
 	// ── 3. Full strict Cordis v4 runtime + Telemetry + Transcript + API + Channels + Plan ──
 	const ctx = new Context();
 	const registeredCommands = new Map();
+	const registeredSkills = new Map();
 	const registeredRoutes = [];
 	const liveAgents = new Map();
 
@@ -274,6 +275,15 @@ try {
 			return () => registeredCommands.delete(def.name);
 		}
 	}
+	class MockSkillsService extends Service {
+		constructor(c) {
+			super(c, "skills");
+		}
+		register(def) {
+			registeredSkills.set(def.name, def);
+			return () => registeredSkills.delete(def.name);
+		}
+	}
 	class MockLlmService extends Service {
 		constructor(c) {
 			super(c, "llm");
@@ -305,6 +315,7 @@ try {
 	ctx.plugin(ToolsService);
 	ctx.plugin(MockAgentsService);
 	ctx.plugin(MockCommandsService);
+	ctx.plugin(MockSkillsService);
 	ctx.plugin(MockLlmService);
 	ctx.plugin(MockWebServerService);
 
@@ -313,12 +324,16 @@ try {
 
 	assert.ok(ctx.tools.get("swarm"), "real ToolRegistry registered swarm tool");
 	assert.ok(ctx.tools.get("swarm_board"), "real ToolRegistry registered swarm_board tool");
-	assert.ok(registeredCommands.has("swarm"), "/swarm command registered");
+	assert.ok(registeredSkills.has("swarm"), "/swarm registered as composable user-invocable skill");
+	assert.equal(registeredSkills.get("swarm").invocation.userInvocable, true);
+	assert.equal(registeredSkills.get("swarm").invocation.modelInvocable, false);
+	assert.ok(!registeredCommands.has("swarm"), "/swarm must NOT be registered as exclusive leading command");
+	assert.ok(registeredCommands.has("swarm-ctl"), "/swarm-ctl zero-token management command registered");
 	assert.equal(registeredRoutes.length, 1, "webServer api route registered");
 	const apiHandler = registeredRoutes[0].handler;
 
 	const coord = makeFakeAgent("root-session-1");
-	const swarmCmd = registeredCommands.get("swarm");
+	const swarmCmd = registeredCommands.get("swarm-ctl");
 	const swarmTool = ctx.tools.get("swarm");
 	const boardTool = ctx.tools.get("swarm_board");
 
@@ -343,17 +358,83 @@ try {
 		/active swarm/
 	);
 
-	// Activate via /swarm <goal>
-	const startRes = await swarmCmd.handler({
-		agent: coord,
-		rawInput: "Refactor auth & tests",
-		attachments: [],
-		signal: new AbortController().signal
+	// Activate via composable `/engineer /swarm <goal>` through real `agent/pre-step` waterfall!
+	const userMsgInline = {
+		id: "u-inline-1",
+		role: "user",
+		content: [{ type: "text", text: "/engineer /swarm Refactor auth & tests" }],
+		source: { kind: "user" }
+	};
+	const preStepRes = await ctx.waterfall(
+		"agent/pre-step",
+		{
+			agent: coord,
+			messages: [userMsgInline],
+			turn: 1,
+			step: 1,
+			signal: new AbortController().signal
+		},
+		async () => ({ kind: "enter", messages: [userMsgInline] })
+	);
+	assert.equal(preStepRes.kind, "enter");
+	assert.equal(preStepRes.messages.length, 2, "pre-step preserves original user message (with /engineer) + injects swarm activation notice");
+	assert.equal(preStepRes.messages[0].content[0].text, "/engineer /swarm Refactor auth & tests");
+	assert.equal(preStepRes.messages[1].source.kind, "swarm-activation");
+	assert.equal(preStepRes.messages[1].source.form, "notice");
+	assert.match(preStepRes.messages[1].content[0].text, /Refactor auth & tests/);
+
+	// Also verify `/swarm /engineer <goal>` (leading order) & composer `/api/arm` toggle on separate test sessions!
+	const coordArm = makeFakeAgent("root-session-arm");
+	const armRes = await callApi(apiHandler, "POST", "/dsh-plugin-swarm/api/arm", {
+		sessionId: "root-session-arm",
+		armed: true
 	});
-	assert.equal(startRes.kind, "success");
-	assert.equal(coord._followups.length, 1);
-	assert.equal(coord._followups[0].source.kind, "swarm-activation");
-	assert.equal(coord._followups[0].source.form, "notice");
+	assert.equal(armRes.status, 200);
+	assert.equal(armRes.body.armed, true);
+	const stateArmed = await callApi(apiHandler, "GET", "/dsh-plugin-swarm/api/state?sessionId=root-session-arm");
+	assert.equal(stateArmed.body.armed, true);
+	const plainWithEngineer = {
+		id: "u-arm-1",
+		role: "user",
+		content: [{ type: "text", text: "/engineer Implement username + email login" }],
+		source: { kind: "user" }
+	};
+	const armedPreStep = await ctx.waterfall(
+		"agent/pre-step",
+		{
+			agent: coordArm,
+			messages: [plainWithEngineer],
+			turn: 1,
+			step: 1,
+			signal: new AbortController().signal
+		},
+		async () => ({ kind: "enter", messages: [plainWithEngineer] })
+	);
+	assert.equal(armedPreStep.messages.length, 2, "armed session activates Swarm on plain /engineer message without typing /swarm");
+	const stateAfterArm = await callApi(apiHandler, "GET", "/dsh-plugin-swarm/api/state?sessionId=root-session-arm");
+	assert.equal(stateAfterArm.body.armed, false, "armed flag consumed after activation");
+	assert.equal(stateAfterArm.body.swarm.active, true, "armed session activated swarm cleanly");
+
+	// Verify inline `/swarm stop` via pre-step deactivates cleanly without restarting
+	const stopInlineMsg = {
+		id: "u-arm-stop",
+		role: "user",
+		content: [{ type: "text", text: "/swarm stop" }],
+		source: { kind: "user" }
+	};
+	await ctx.waterfall(
+		"agent/pre-step",
+		{
+			agent: coordArm,
+			messages: [stopInlineMsg],
+			turn: 2,
+			step: 1,
+			signal: new AbortController().signal
+		},
+		async () => ({ kind: "enter", messages: [stopInlineMsg] })
+	);
+	const stateAfterInlineStop = await callApi(apiHandler, "GET", "/dsh-plugin-swarm/api/state?sessionId=root-session-arm");
+	assert.equal(stateAfterInlineStop.body.swarm.active, false, "inline `/swarm stop` deactivates swarm");
 
 	// Coordinator prompt section should assemble cleanly via REAL SystemPromptService!
 	const assembled = await ctx.systemPrompt.assemble({ agent: coord });
@@ -406,7 +487,7 @@ try {
 	);
 	assert.match(planOut, /Updated Swarm Overview plan/);
 
-	const allAgents = [...liveAgents.values()].filter((a) => a.id !== coord.id);
+	const allAgents = [...liveAgents.values()].filter((a) => a.id !== coord.id && a.id !== coordArm.id);
 	assert.equal(allAgents.length, 2);
 	const [w1, w2] = allAgents;
 
@@ -843,7 +924,16 @@ try {
 	assert.equal(registeredTabs[0].guide[0].id, "board", "sidebarRightTabs guide entry has required id");
 	assert.equal(registeredActivities.length, 1, "registered swarm-workers activity in Session Island");
 	assert.equal(registeredActivities[0].id, "swarm-workers");
-	assert.equal(registeredSlots.length, 3, "registered tab body, tab title, and session island icon");
+	assert.equal(registeredSlots.length, 4, "registered tab body, tab title, session island icon, and composer left toggle");
+
+	// Render Composer toolbar toggle button (`conversation.input.left`)
+	const toggleSlot = registeredSlots.find((s) => s.meta.name === "conversation.input.left");
+	assert.ok(toggleSlot, "composer toolbar Swarm toggle registered in conversation.input.left");
+	const SwarmComposerToggle = toggleSlot.Comp;
+	const { openSwarmTab } = toggleSlot.meta.inject();
+	hookStates = []; hookIdx = 0; pendingEffects = [];
+	const toggleOffTree = SwarmComposerToggle({ sessionId: "s-toggle", t: (k) => k, openSwarmTab });
+	assert.equal(toggleOffTree.props["data-state"], "off");
 
 	// Render SwarmBody across Empty -> Overview -> Live Trace -> Board!
 	const bodySlot = registeredSlots.find((s) => s.meta.name === "sidebar.right.pane.tab");
