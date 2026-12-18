@@ -39,7 +39,9 @@ const originalDshHome = process.env.DSH_HOME;
 process.env.DSH_HOME = join(tmpRoot, "dsh-home");
 
 /** Helper to invoke registered webServer handler directly with fake req/res. */
-async function callApi(routeHandler, method, path, bodyObj, { headers: extraHeaders = {}, peer } = {}) {
+async function callApi(routeHandler, method, path, bodyObj, opts = {}) {
+	const extraHeaders = opts.headers ?? {};
+	const peer = "peer" in opts ? opts.peer : { principal: { kind: "owner" } };
 	const req = new EventEmitter();
 	req.method = method;
 	req.url = path;
@@ -48,6 +50,8 @@ async function callApi(routeHandler, method, path, bodyObj, { headers: extraHead
 		...extraHeaders
 	};
 	req.destroy = () => {};
+	req.pause = () => {};
+	req.complete = true;
 	const headers = {};
 	let chunks = [];
 	const res = new EventEmitter();
@@ -93,9 +97,12 @@ try {
 	assert.equal(isDonePost("@coordinator **[done]** Bold done marker"), true);
 	assert.equal(isDonePost("@coordinator `[done]` inside code span"), false);
 	assert.equal(isDonePost("@coordinator still working"), false);
-	const shots = extractScreenshots("Looks good!\nScreenshot: C:\\tmp\\before.png | Fixed header layout\nScreenshot: \\\\attacker\\share\\leak.png | UNC blocked\n");
-	assert.equal(shots.length, 1, "UNC paths rejected at screenshot extraction");
+	const shots = extractScreenshots(
+		"Looks good!\nScreenshot: C:\\tmp\\before.png | Fixed header layout\nscreenshot: C:\\tmp\\lower.png | Lowercase ok\nScreenshot: \\\\attacker\\share\\leak.png | UNC blocked\nScreenshot: \\/attacker\\share\\mixed1.png | Mixed UNC blocked\nScreenshot: /\\attacker/share/mixed2.png | Mixed UNC 2 blocked\n```\nScreenshot: C:\\tmp\\inside-code.png | Code block ignored\n```\n"
+	);
+	assert.equal(shots.length, 2, "UNC, mixed-slash UNC, and fenced code block screenshots rejected; case-insensitive works");
 	assert.equal(shots[0].caption, "Fixed header layout");
+	assert.equal(shots[1].caption, "Lowercase ok");
 	assert.doesNotThrow(() => assertValidWorkerName("coder-1"));
 	assert.throws(() => assertValidWorkerName("Coordinator"));
 	assert.throws(() => assertValidWorkerName("all"));
@@ -330,26 +337,49 @@ try {
 	assert.ok(!registeredCommands.has("swarm"), "/swarm must NOT be registered as exclusive leading command");
 	assert.ok(registeredCommands.has("swarm-ctl"), "/swarm-ctl zero-token management command registered");
 	assert.equal(registeredRoutes.length, 1, "webServer api route registered");
+	assert.equal(registeredRoutes[0].auth, "required", "webServer route explicitly declares auth: required");
 	const apiHandler = registeredRoutes[0].handler;
+
+	// Fail-closed security: missing peer MUST return 403!
+	const noPeerRes = await callApi(apiHandler, "GET", "/dsh-plugin-swarm/api/models", undefined, { peer: undefined });
+	assert.equal(noPeerRes.status, 403, "missing peer fails closed with 403");
+
+	// Non-object JSON body (null / array) returns 400 (never 500 TypeError)
+	const nullBodyRes = await callApi(apiHandler, "POST", "/dsh-plugin-swarm/api/arm", null);
+	assert.equal(nullBodyRes.status, 400, "JSON null body returns 400");
+	const arrBodyRes = await callApi(apiHandler, "POST", "/dsh-plugin-swarm/api/arm", [1, 2, 3]);
+	assert.equal(arrBodyRes.status, 400, "JSON array body returns 400");
 
 	const coord = makeFakeAgent("root-session-1");
 	const swarmCmd = registeredCommands.get("swarm-ctl");
 	const swarmTool = ctx.tools.get("swarm");
 	const boardTool = ctx.tools.get("swarm_board");
 
+	// Verify `host: "independent"` on both tools (required for non-local/PTC hosts)
+	assert.equal(swarmTool.host, "independent", "swarm tool declares host: independent");
+	assert.equal(boardTool.host, "independent", "swarm_board tool declares host: independent");
+
 	// Verify strict JSON Schema compliance on `swarm` tool (all properties typed, no untyped overloaded `tasks`)
 	assert.equal(swarmTool.parameters.properties.tasks.type, "array", "swarm.tasks must be typed array for strict JSON Schema");
 	assert.equal(swarmTool.parameters.properties.plan_tasks.type, "array", "swarm.plan_tasks must be typed array");
 	assert.equal(swarmTool.parameters.properties.threads.items.additionalProperties, false, "threads.items must set additionalProperties: false");
 
-	// Guardrail: malformed non-object args must throw cleanly instead of TypeError
+	// Guardrail: malformed non-object args & invalid parameter types must throw cleanly
 	await assert.rejects(
 		() => swarmTool.execute(null, { agent: coord, signal: new AbortController().signal }),
 		/JSON object/
 	);
 	await assert.rejects(
+		() => swarmTool.execute({ action: "add", name: "x", brief: "y", n: 0 }, { agent: coord, signal: new AbortController().signal }),
+		/`n` must be an integer/
+	);
+	await assert.rejects(
 		() => boardTool.execute("bad-json", { agent: coord, signal: new AbortController().signal }),
 		/JSON object/
+	);
+	await assert.rejects(
+		() => boardTool.execute({ action: "post", message: { bad: 1 } }, { agent: coord, signal: new AbortController().signal }),
+		/`message` must be a string/
 	);
 
 	// Guardrail: calling swarm tool before /swarm must fail.
@@ -358,12 +388,49 @@ try {
 		/active swarm/
 	);
 
-	// Activate via composable `/engineer /swarm <goal>` through real `agent/pre-step` waterfall!
+	// Regression: `/swarm` inside fenced code block must NOT activate Swarm!
+	const codeBlockMsg = {
+		id: "u-code-only",
+		role: "user",
+		content: [{ type: "text", text: "How does this work?\n```\n/swarm fix bug\n```" }],
+		source: { kind: "user" }
+	};
+	const codeBlockRes = await ctx.waterfall(
+		"agent/pre-step",
+		{ agent: coord, messages: [codeBlockMsg], turn: 1, step: 1, signal: new AbortController().signal },
+		async () => ({ kind: "enter", messages: [codeBlockMsg] })
+	);
+	assert.equal(codeBlockRes.messages.length, 1, "fenced code block `/swarm` must NOT trigger activation");
+
+	// Regression (P0): Turn 1 Step 1 Coordinator prompt works BEFORE agent/pre-step via `agent/inbox/claimed`
+	// AND handles `{{...}}` template syntax safely (`interpolate: false`)!
 	const userMsgInline = {
 		id: "u-inline-1",
 		role: "user",
-		content: [{ type: "text", text: "/engineer /swarm Refactor auth & tests" }],
+		content: [{ type: "text", text: "/engineer /swarm Refactor auth & ${{ secrets.TOKEN }} tests" }],
 		source: { kind: "user" }
+	};
+	coord.ctx.emit("agent/inbox/claimed", { agent: coord, message: userMsgInline, turn: 1 });
+	const turn1Assembled = await ctx.systemPrompt.assemble({ agent: coord });
+	const turn1CoordSection = turn1Assembled.sections.find((s) => s.name === "swarm:coordinator-policy");
+	assert.ok(
+		turn1CoordSection && /Active Swarm Coordinator Mode/.test(turn1CoordSection.text),
+		"Turn 1 Step 1 systemPrompt includes swarm:coordinator-policy BEFORE pre-step runs (and tolerates {{...}})"
+	);
+
+	// Activate via composable `/engineer /swarm <goal>` through real `agent/pre-step` waterfall
+	// simulating `dsh-tool-skill` injecting `<skill_content name="swarm">` + `<skill_content name="engineer">`!
+	const fakeSwarmSkillMsg = {
+		id: "sk-swarm-1",
+		role: "user",
+		content: [{ type: "text", text: "<skill_content name=\"swarm\">dup</skill_content>" }],
+		source: { kind: "skill-invocation", name: "swarm" }
+	};
+	const fakeEngineerSkillMsg = {
+		id: "sk-eng-1",
+		role: "user",
+		content: [{ type: "text", text: "<skill_content name=\"engineer\">keep</skill_content>" }],
+		source: { kind: "skill-invocation", name: "engineer" }
 	};
 	const preStepRes = await ctx.waterfall(
 		"agent/pre-step",
@@ -374,14 +441,26 @@ try {
 			step: 1,
 			signal: new AbortController().signal
 		},
-		async () => ({ kind: "enter", messages: [userMsgInline] })
+		async () => ({ kind: "enter", messages: [userMsgInline, fakeEngineerSkillMsg, fakeSwarmSkillMsg] })
 	);
 	assert.equal(preStepRes.kind, "enter");
-	assert.equal(preStepRes.messages.length, 2, "pre-step preserves original user message (with /engineer) + injects swarm activation notice");
-	assert.equal(preStepRes.messages[0].content[0].text, "/engineer /swarm Refactor auth & tests");
-	assert.equal(preStepRes.messages[1].source.kind, "swarm-activation");
-	assert.equal(preStepRes.messages[1].source.form, "notice");
-	assert.match(preStepRes.messages[1].content[0].text, /Refactor auth & tests/);
+	assert.equal(preStepRes.messages.length, 3, "pre-step keeps user + /engineer skill, strips duplicate /swarm skill, injects activation notice");
+	assert.equal(preStepRes.messages[1].source.name, "engineer", "co-invoked /engineer skill preserved");
+	assert.equal(preStepRes.messages[2].source.kind, "swarm-activation");
+	assert.equal(preStepRes.messages[2].source.form, "notice");
+	assert.match(preStepRes.messages[2].content[0].text, /Refactor auth/);
+
+	// Regression: POST /arm on already-active swarm returns 400, and POST /start returns 409!
+	const armActiveRes = await callApi(apiHandler, "POST", "/dsh-plugin-swarm/api/arm", {
+		sessionId: "root-session-1",
+		armed: true
+	});
+	assert.equal(armActiveRes.status, 400, "POST /arm rejects already-active swarm");
+	const dupStartRes = await callApi(apiHandler, "POST", "/dsh-plugin-swarm/api/start", {
+		sessionId: "root-session-1",
+		goal: "Duplicate start"
+	});
+	assert.equal(dupStartRes.status, 409, "POST /start rejects already-active swarm with 409");
 
 	// Also verify `/swarm /engineer <goal>` (leading order) & composer `/api/arm` toggle on separate test sessions!
 	const coordArm = makeFakeAgent("root-session-arm");
@@ -415,14 +494,21 @@ try {
 	assert.equal(stateAfterArm.body.armed, false, "armed flag consumed after activation");
 	assert.equal(stateAfterArm.body.swarm.active, true, "armed session activated swarm cleanly");
 
-	// Verify inline `/swarm stop` via pre-step deactivates cleanly without restarting
+	// Verify inline `/swarm stop` strips `<skill_content name="swarm">`, suppresses Turn prompt, and deactivates cleanly
 	const stopInlineMsg = {
 		id: "u-arm-stop",
 		role: "user",
 		content: [{ type: "text", text: "/swarm stop" }],
 		source: { kind: "user" }
 	};
-	await ctx.waterfall(
+	coordArm.ctx.emit("agent/inbox/claimed", { agent: coordArm, message: stopInlineMsg, turn: 2 });
+	const stopAssembled = await ctx.systemPrompt.assemble({ agent: coordArm });
+	assert.equal(
+		stopAssembled.sections.find((s) => s.name === "swarm:coordinator-policy")?.text ?? "",
+		"",
+		"inline `/swarm stop` suppresses coordinator systemPrompt BEFORE pre-step"
+	);
+	const stopDecision = await ctx.waterfall(
 		"agent/pre-step",
 		{
 			agent: coordArm,
@@ -431,7 +517,11 @@ try {
 			step: 1,
 			signal: new AbortController().signal
 		},
-		async () => ({ kind: "enter", messages: [stopInlineMsg] })
+		async () => ({ kind: "enter", messages: [stopInlineMsg, fakeSwarmSkillMsg] })
+	);
+	assert.ok(
+		!stopDecision.messages.some((m) => m.source?.kind === "skill-invocation" && m.source?.name === "swarm"),
+		"inline `/swarm stop` strips contradictory `<skill_content name=\"swarm\">`"
 	);
 	const stateAfterInlineStop = await callApi(apiHandler, "GET", "/dsh-plugin-swarm/api/state?sessionId=root-session-arm");
 	assert.equal(stateAfterInlineStop.body.swarm.active, false, "inline `/swarm stop` deactivates swarm");
@@ -806,6 +896,10 @@ try {
 	assert.equal(pkgJson.name, "dsh-plugin-swarm");
 	assert.equal(pkgJson.dsh?.bundle?.patch, "./cordis.patch.yml");
 	assert.equal(pkgJson.dsh?.client?.platform, "web");
+	assert.ok(
+		pkgJson.dsh?.client?.inject?.includes("@deepseek-ai/dsh-client-ui-conversation"),
+		"package.json dsh.client.inject includes @deepseek-ai/dsh-client-ui-conversation"
+	);
 	assert.equal(pkgJson.exports?.["./client"], "./lib/client.js");
 	assert.equal(pkgJson.scripts?.prepare, undefined);
 	assert.ok(existsSync(new URL("../cordis.patch.yml", import.meta.url)));
@@ -832,6 +926,8 @@ try {
 		URLSearchParams,
 		AbortController,
 		fetch: async (url) => ({
+			ok: true,
+			status: 200,
 			json: async () => fakeFetchResponses.get(url) ?? { ok: true, swarm: null, models: [] }
 		}),
 		console,
@@ -926,14 +1022,25 @@ try {
 	assert.equal(registeredActivities[0].id, "swarm-workers");
 	assert.equal(registeredSlots.length, 4, "registered tab body, tab title, session island icon, and composer left toggle");
 
-	// Render Composer toolbar toggle button (`conversation.input.left`)
+	// Render Composer toolbar toggle button (`conversation.input.left`) — MUST use `id` (list slot), NOT `key`!
 	const toggleSlot = registeredSlots.find((s) => s.meta.name === "conversation.input.left");
 	assert.ok(toggleSlot, "composer toolbar Swarm toggle registered in conversation.input.left");
+	assert.equal(toggleSlot.meta.id, "dsh-plugin-swarm", "list slot conversation.input.left MUST pass `id` (not `key`)");
+	assert.equal(toggleSlot.meta.key, undefined, "list slot conversation.input.left must not pass `key`");
 	const SwarmComposerToggle = toggleSlot.Comp;
 	const { openSwarmTab } = toggleSlot.meta.inject();
 	hookStates = []; hookIdx = 0; pendingEffects = [];
 	const toggleOffTree = SwarmComposerToggle({ sessionId: "s-toggle", t: (k) => k, openSwarmTab });
 	assert.equal(toggleOffTree.props["data-state"], "off");
+	// Hidden automatically inside subagent sessions via `useSession(s => s.subagent)`!
+	hookStates = []; hookIdx = 0; pendingEffects = [];
+	const toggleSubagentTree = SwarmComposerToggle({
+		sessionId: "s-subagent",
+		t: (k) => k,
+		openSwarmTab,
+		useSession: (sel) => sel({ subagent: { parentSessionId: "s-root" }, removed: false })
+	});
+	assert.equal(toggleSubagentTree, null, "composer Swarm toggle hides inside subagent sessions");
 
 	// Render SwarmBody across Empty -> Overview -> Live Trace -> Board!
 	const bodySlot = registeredSlots.find((s) => s.meta.name === "sidebar.right.pane.tab");
@@ -1173,6 +1280,217 @@ try {
 	await mRuntime.disposeAllWorkersForRoot(mCoord.id, { cleanupWorkspaces: true, deactivate: true });
 	await mRuntime.dispose();
 	console.log("PASS 6: stall monitor escalation & 3-alert cap, fork model/cwd override, and cancelled-turn no-relay verified");
+
+	// ── 7. v0.2.4 Deep Audit Regressions: compaction surfaceOp, telemetry drafts/stopped/fork, _withSessionLock rejection, fallback whenIdle, brief [done], SSE peer.signal ──
+	const { buildTranscriptFromEvents, SwarmTelemetry } = await import("../lib/telemetry.js");
+	const { registerSwarmApi } = await import("../lib/api.js");
+
+	// 7a. Compaction `surfaceOp: { op: "replace" }` MUST NOT overwrite tool output/duration or appear as user message!
+	const t0 = Date.now() - 600_000;
+	const compactedEvents = [
+		{ seq: 0, time: t0, type: "tool/call", data: { callId: "c1", name: "pwsh", arguments: { command: "pnpm test" } } },
+		{
+			seq: 1,
+			time: t0 + 500,
+			type: "tool/result",
+			data: { message: { toolCallId: "c1", content: [{ type: "text", text: "ALL 42 TESTS PASSED" }], isError: false } }
+		},
+		// Compaction replacement events (hours later)
+		{
+			seq: 2,
+			time: t0 + 300_000,
+			type: "tool/result",
+			surfaceOp: { op: "replace", startSeq: 1, endSeq: 1 },
+			data: { message: { toolCallId: "c1", content: [{ type: "text", text: "[pruned]" }], isError: false } }
+		},
+		{
+			seq: 3,
+			time: t0 + 300_001,
+			type: "user/message",
+			surfaceOp: { op: "replace", startSeq: 0, endSeq: 1 },
+			data: { content: [{ type: "text", text: "INTERNAL COMPACTION SUMMARY" }], source: { kind: "compaction" } }
+		}
+	];
+	const cleanTxItems = buildTranscriptFromEvents(compactedEvents, 160);
+	assert.equal(cleanTxItems.length, 1, "replacement compaction events filtered out of durable transcript");
+	assert.equal(cleanTxItems[0].output, "ALL 42 TESTS PASSED", "pruned replacement must NOT overwrite original tool output");
+	assert.equal(cleanTxItems[0].durationMs, 500, "pruned replacement must NOT corrupt tool duration");
+
+	// 7b. Telemetry: `agent/error` clears `liveToolDrafts`, >4KB tool args keep JSON head, `markTerminal("stopped")` blocks late turn/end, `inheritedEventCount` isolates forked metrics
+	const tCtx = new Context();
+	const tel = new SwarmTelemetry(tCtx);
+	const tScope = createScope(tCtx, "fork-tel-1");
+	const fakeForkedAgent = {
+		id: "fork-tel-1",
+		status: "idle",
+		ctx: tScope.ctx,
+		session: {
+			id: "fork-tel-1",
+			inheritedEventCount: 2,
+			snapshotEvents: () => [
+				{ seq: 0, time: t0, type: "step/start", data: { turn: 9, step: 88 } },
+				{
+					seq: 1,
+					time: t0 + 10,
+					type: "assistant/message",
+					data: { message: { content: [{ type: "reasoning", text: "PARENT SECRET THINKING" }] }, usage: { totalTokens: 99999 } }
+				}
+			]
+		}
+	};
+	const disposeTelObs = tel.observeAgent({ rootSessionId: "r-tel" }, "forked", fakeForkedAgent);
+	const forkLiveInit = tel.getMemberLive("fork-tel-1", "waiting");
+	assert.equal(forkLiveInit.step, 0, "forked worker does not inherit parent step count");
+	assert.equal(forkLiveInit.thinkingPreview, "", "forked worker does not inherit parent thinking preview");
+	assert.equal(forkLiveInit.tokens.total, 0, "forked worker does not inherit parent token total");
+
+	// Stream >4KB tool args: head keys stay intact, and agent/error clears liveToolDrafts
+	const hugeChunk = `{"command":"echo hi","padding":"${"x".repeat(5000)}"}`;
+	tScope.ctx.emit("agent/assistant-stream", {
+		frame: { type: "chunk", chunk: { type: "tool-call-delta", index: 0, id: "call-big", name: "pwsh", argumentsDelta: hugeChunk } }
+	});
+	const liveMidDraft = tel.getMemberLive("fork-tel-1", "working");
+	assert.match(liveMidDraft.activeTools[0].argsPreview, /echo hi/, "head of >4KB streaming tool args preserved");
+	tScope.ctx.emit("agent/error", { error: new Error("stream aborted") });
+	const liveAfterErr = tel.getMemberLive("fork-tel-1", "waiting");
+	assert.equal(liveAfterErr.activeTools.length, 0, "agent/error clears liveToolDrafts (no ghost active tool)");
+	assert.equal(liveAfterErr.phase, "error");
+
+	// markTerminal("stopped") blocks late turn/end from flipping phase back to idle
+	tel.clearError("fork-tel-1");
+	tel.markTerminal("fork-tel-1", "stopped");
+	tCtx.emit("session/event", fakeForkedAgent.session, { seq: 5, time: Date.now(), type: "turn/end", data: { reason: { kind: "aborted" } } });
+	assert.equal(tel.getMemberLive("fork-tel-1", "waiting").phase, "stopped", "stopped terminal blocks late turn/end");
+	disposeTelObs();
+	tel.dispose();
+
+	// 7c. `_withSessionLock` rejection MUST NOT emit unhandledRejection + `handleWorkerError` awaits `whenIdle()` + `brief` mentioning `[done]` does NOT mark coordinator done
+	let unhandledCount = 0;
+	const onUnhandled = () => { unhandledCount += 1; };
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		const rCtx = new Context();
+		const rStore = new SwarmStore({ stateDir: join(tmpRoot, "r7-state") });
+		const rAgents = new Map();
+		class RAgents extends Service {
+			constructor(c) { super(c, "agents"); }
+			get(id) { return rAgents.get(id); }
+		}
+		class RWeb extends Service {
+			constructor(c) { super(c, "webServer"); }
+			register(route) { this._route = route; return () => {}; }
+		}
+		rCtx.plugin(RAgents);
+		rCtx.plugin(RWeb);
+		await new Promise((r) => setTimeout(r, 15));
+		const rRuntime = new SwarmRuntime(rCtx, rStore);
+
+		// Test _withSessionLock rejection safety
+		await assert.rejects(() => rRuntime._withSessionLock("lock-err-test", async () => { throw new Error("boom"); }), /boom/);
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(unhandledCount, 0, "_withSessionLock rejection must NOT cause UnhandledPromiseRejection");
+
+		// Test brief mentioning `[done]` does NOT set coordinator.donePostId
+		const rCoord = {
+			id: "r7-coord",
+			status: "idle",
+			ctx: createScope(rCtx, "r7-coord").ctx,
+			model: { current: () => ({ provider: "newapi", model: "working-model" }), select() {} },
+			session: { id: "r7-coord", seq: 0, header: { id: "r7-coord", cwd: repoDir }, append() {}, snapshotEvents: () => [] },
+			followup() {},
+			steer() {}
+		};
+		rAgents.set("r7-coord", rCoord);
+		const rSwarm = rRuntime.activateSwarm(rCoord, { goal: "Test brief done + fallback whenIdle" });
+		const briefPost = rStore.appendPost(rSwarm, {
+			author: "coordinator",
+			body: "@w1 Please finish and post [done] when complete.",
+			kind: "brief",
+			mentions: ["w1"]
+		});
+		assert.equal(briefPost.isDone, false, "brief mentioning [done] must NOT mark post isDone");
+		assert.equal(rSwarm.members.coordinator.donePostId, null, "brief mentioning [done] must NOT mark coordinator donePostId");
+
+		// Test handleWorkerError awaits whenIdle() so fallback calls followup() instead of stranding steer()!
+		let resolveIdle;
+		const idlePromise = new Promise((r) => { resolveIdle = r; });
+		const rWorkerFollowups = [];
+		const rWorkerSteers = [];
+		const rWorker = {
+			id: "r7-worker",
+			status: "running",
+			ctx: createScope(rCtx, "r7-worker").ctx,
+			model: { current: () => ({ provider: "bad", model: "empty-bal" }), select() {} },
+			session: { id: "r7-worker", seq: 0, header: { id: "r7-worker", cwd: repoDir }, append() {}, snapshotEvents: () => [] },
+			whenIdle: () => idlePromise,
+			followup: (m) => rWorkerFollowups.push(m),
+			steer: (m) => rWorkerSteers.push(m)
+		};
+		rAgents.set("r7-worker", rWorker);
+		rStore.addMember(rSwarm, {
+			name: "w1",
+			sessionId: "r7-worker",
+			addedBy: "coordinator",
+			workspaceMode: "inherit",
+			workspacePath: repoDir,
+			provider: "bad",
+			model: "empty-bal",
+			status: "working",
+			fallbackRoutes: [],
+			triedRoutes: [],
+			channels: ["main"],
+			helpers: []
+		});
+		const wLiveState = { handle: { agent: rWorker, dispose: async () => {} }, disposeTelemetry: () => {} };
+		rRuntime.liveWorkers.set("r7-worker", wLiveState);
+		const errPromise = rRuntime.handleWorkerError(rSwarm, "w1", wLiveState, new Error("Insufficient Balance"));
+		await new Promise((r) => setTimeout(r, 15));
+		assert.equal(rWorkerSteers.length, 0, "handleWorkerError must wait for whenIdle() instead of stranding steer()");
+		rWorker.status = "idle";
+		resolveIdle();
+		await errPromise;
+		assert.equal(rWorkerSteers.length, 0, "auto-fallback never strands message in steer()");
+		assert.equal(rWorkerFollowups.length, 1, "auto-fallback wakes worker via followup() once idle");
+
+		// 7d. SSE GET /events streams initial snapshot, arm event, and closes cleanly on peer.signal abort!
+		const unregApi = registerSwarmApi(rCtx, rRuntime, rStore);
+		const sseHandler = rCtx.webServer._route.handler;
+		const peerAc = new AbortController();
+		const sseEvents = [];
+		let sseEnded = false;
+		const sseReq = new EventEmitter();
+		sseReq.method = "GET";
+		sseReq.url = "/dsh-plugin-swarm/api/events?sessionId=r7-sse-session";
+		sseReq.headers = {};
+		const sseRes = new EventEmitter();
+		sseRes.statusCode = 200;
+		sseRes.headersSent = false;
+		sseRes.writableEnded = false;
+		sseRes.destroyed = false;
+		sseRes.setHeader = () => {};
+		sseRes.flushHeaders = () => {};
+		sseRes.write = (chunk) => {
+			const str = String(chunk);
+			if (str.startsWith("data: ")) sseEvents.push(JSON.parse(str.slice(6).trim()));
+			return true;
+		};
+		sseRes.end = () => {
+			sseEnded = true;
+			sseRes.writableEnded = true;
+		};
+		await sseHandler(sseReq, sseRes, { principal: { kind: "owner" }, signal: peerAc.signal });
+		assert.equal(sseEvents[0]?.type, "snapshot", "SSE delivers initial snapshot");
+		rRuntime.setSessionArmed("r7-sse-session", true);
+		assert.ok(sseEvents.some((e) => e.type === "arm" && e.armed === true), "SSE streams arm toggle events");
+		peerAc.abort();
+		assert.equal(sseEnded, true, "SSE closes cleanly when peer.signal aborts");
+		unregApi();
+
+		await rRuntime.dispose();
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+	}
+	console.log("PASS 7: compaction replace filter, telemetry drafts/fork/stopped, lock rejection, fallback whenIdle, brief [done], and SSE peer.signal verified");
 } finally {
 	if (originalDshHome === undefined) delete process.env.DSH_HOME;
 	else process.env.DSH_HOME = originalDshHome;
