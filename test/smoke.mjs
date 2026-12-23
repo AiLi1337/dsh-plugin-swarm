@@ -949,8 +949,12 @@ try {
 			if (!(i in hookStates)) hookStates[i] = typeof init === "function" ? init() : init;
 			return [hookStates[i], (v) => { hookStates[i] = typeof v === "function" ? v(hookStates[i]) : v; }];
 		},
-		useEffect(fn) {
-			pendingEffects.push(fn);
+		useEffect(fn, deps) {
+			const i = hookIdx++;
+			const prev = hookStates[i];
+			const changed = !prev || !Array.isArray(deps) || !Array.isArray(prev.deps) || deps.length !== prev.deps.length || deps.some((d, idx) => !Object.is(d, prev.deps[idx]));
+			hookStates[i] = { deps };
+			if (changed) pendingEffects.push(fn);
 		},
 		useRef(init) {
 			const i = hookIdx++;
@@ -1060,9 +1064,9 @@ try {
 		channels: [{ name: "main", topic: "Main", memberCount: 3 }, { name: "backend", topic: "Backend", memberCount: 2 }],
 		screenshots: [{ id: "shot-1", postId: 2, author: "verifier", caption: "Verified UI", timestamp: new Date().toISOString() }],
 		members: [
-			{ name: "coordinator", sessionId: "s-ui", status: "waiting", provider: "newapi", model: "deepseek-flash-eco", workspaceMode: "inherit", channels: ["main"], live: { phase: "idle", step: 1, tokens: { total: 1200 }, activeTools: [], thinkingPreview: "" } },
-			{ name: "coder-1", sessionId: "s-w1", status: "working", provider: "newapi", model: "deepseek-flash-eco", workspaceMode: "share", branchName: "dsh-swarm/coder-1", channels: ["main", "backend"], live: { phase: "thinking", step: 2, turnStartedAt: Date.now() - 5000, tokens: { total: 8400 }, activeTools: [], thinkingPreview: "Checking edge cases..." } },
-			{ name: "verifier", sessionId: "s-w2", status: "waiting", provider: "newapi", model: "deepseek-flash-eco", workspaceMode: "inherit", channels: ["main"], donePostId: 2, doneSummary: "All tests pass", live: { phase: "idle", step: 1, tokens: { total: 3200 }, activeTools: [] } }
+			{ name: "coordinator", sessionId: "s-ui", status: "waiting", provider: "newapi", model: "deepseek-flash-eco", workspaceMode: "inherit", channels: ["main"], live: { phase: "idle", step: 1, tokens: { total: 1200 }, speed: { tps: 92, estimated: false, lastStepTps: 95, decodeTokens: 460, decodeMs: 5000 }, activeTools: [], thinkingPreview: "" } },
+			{ name: "coder-1", sessionId: "s-w1", status: "working", provider: "newapi", model: "deepseek-flash-eco", workspaceMode: "share", branchName: "dsh-swarm/coder-1", channels: ["main", "backend"], live: { phase: "thinking", step: 2, turnStartedAt: Date.now() - 5000, tokens: { total: 8400 }, speed: { tps: 118, estimated: false, lastStepTps: 120, decodeTokens: 1180, decodeMs: 10000 }, activeTools: [], thinkingPreview: "Checking edge cases..." } },
+			{ name: "verifier", sessionId: "s-w2", status: "waiting", provider: "newapi", model: "deepseek-flash-eco", workspaceMode: "inherit", channels: ["main"], donePostId: 2, doneSummary: "All tests pass", live: { phase: "idle", step: 1, tokens: { total: 3200 }, speed: { tps: 8.6, estimated: false, lastStepTps: 8.6, decodeTokens: 86, decodeMs: 10000 }, activeTools: [] } }
 		],
 		board: [
 			{ id: 1, timestamp: new Date().toISOString(), author: "coordinator", kind: "brief", channel: "backend", mentions: ["coder-1"], channelMentions: [], isDone: false, body: "@coder-1 fix auth" },
@@ -1082,7 +1086,7 @@ try {
 				{ id: "u-1", kind: "user", summary: "Board #1", time: Date.now(), text: "fix auth" },
 				{ id: "r-1", kind: "reasoning", step: 1, chars: 42, text: "Inspecting auth handler..." },
 				{ id: "tc-1", kind: "tool", name: "bash", argsPreview: "command=go test", argsFormatted: "{}", status: "ok", isError: false, output: "PASS", durationMs: 120 },
-				{ id: "a-1", kind: "assistant", model: "newapi/deepseek-flash-eco", time: Date.now(), text: "Fixed!" }
+				{ id: "a-1", kind: "assistant", model: "newapi/deepseek-flash-eco", tps: 120, time: Date.now(), text: "Fixed!" }
 			],
 			streaming: { turn: 1, step: 2, phase: "thinking", thinking: "Verifying final diff...", text: "", toolCalls: [] }
 		}
@@ -1106,6 +1110,10 @@ try {
 	hookIdx = 0; pendingEffects = [];
 	const overviewTree = SwarmBody({ sessionId: "s-ui", t: tFn, openNativeChat, canOpenNativeChat });
 	assert.ok(overviewTree, "Overview tab rendered cleanly");
+	const overviewJson = JSON.stringify(overviewTree);
+	assert.ok(overviewJson.includes("92 t/s"), "Coordinator card displays its own output speed (92 t/s)");
+	assert.ok(overviewJson.includes("118 t/s"), "coder-1 card displays its own output speed (118 t/s)");
+	assert.ok(overviewJson.includes("8.6 t/s"), "verifier card displays decimal speed below 10 (8.6 t/s)");
 
 	// 3) Switch to Live Trace tab (`hookStates[3]` is activeTab, `hookStates[4]` is selectedMember)
 	hookStates[3] = "live";
@@ -1120,6 +1128,9 @@ try {
 	hookIdx = 0; pendingEffects = [];
 	const liveTree = SwarmBody({ sessionId: "s-ui", t: tFn, openNativeChat, canOpenNativeChat });
 	assert.ok(liveTree, "Live Trace tab with thinking & tool cards rendered cleanly");
+	const liveJson = JSON.stringify(liveTree);
+	assert.ok(liveJson.includes("118 t/s"), "Live Trace header displays selected member speed");
+	assert.ok(liveJson.includes("120 t/s"), "Assistant reply header displays per-step speed");
 
 	// 4) Switch to Board tab
 	hookStates[3] = "board";
@@ -1491,6 +1502,147 @@ try {
 		process.off("unhandledRejection", onUnhandled);
 	}
 	console.log("PASS 7: compaction replace filter, telemetry drafts/fork/stopped, lock rejection, fallback whenIdle, brief [done], and SSE peer.signal verified");
+
+	// ── 8. Per-agent output speed (`t/s`) telemetry, DSH compact stream decoding, fork isolation & status formatting ──
+	const { extractStreamFirstTokenTime } = await import("../lib/telemetry.js");
+	const { formatStatusText } = await import("../lib/tools.js");
+
+	// 8a. Packed AssistantStreamRecord first-token time extraction (matches @deepseek-ai/dsh-llm)
+	assert.equal(
+		extractStreamFirstTokenTime([
+			{ type: "chunk", time: 1000, chunk: { type: "block-start", index: 0, blockType: "reasoning" } },
+			{ type: "reasoning-chunks", time0: 1200, index: 0, dt: [50, 50], texts: ["", "thinking", " more"] }
+		]),
+		1250,
+		"extractStreamFirstTokenTime skips empty leading fragments using dt offsets"
+	);
+	assert.equal(
+		extractStreamFirstTokenTime([
+			{ type: "tool-call-chunks", time0: 2500, index: 0, dt: [], id: "c1", name: "read", args: [""] }
+		]),
+		2500,
+		"extractStreamFirstTokenTime treats name-bearing tool-call-chunks as first token at time0"
+	);
+
+	// 8b. Independent per-agent decode speed (live events, in-step retry attempt, hydration, fork isolation)
+	const spdCtx = new Context();
+	const spdTel = new SwarmTelemetry(spdCtx);
+	const alphaScope = createScope(spdCtx, "spd-alpha");
+	const betaScope = createScope(spdCtx, "spd-beta");
+
+	// Alpha: hydrated with 1 inherited parent event (must be ignored) + 1 own step (200 output tokens in 2000ms => 100 t/s)
+	const alphaEvents = [
+		{
+			seq: 0,
+			time: 10_000,
+			type: "assistant/message",
+			data: {
+				turn: 1,
+				step: 1,
+				message: { role: "assistant", content: [{ type: "text", text: "Parent slow output" }] },
+				stream: [{ type: "text-chunks", time0: 1000, index: 0, dt: [], texts: ["Parent slow output"] }],
+				usage: { inputTokens: 10, outputTokens: 9, totalTokens: 19 }
+			}
+		},
+		{ seq: 1, time: 20_000, type: "turn/start", data: { turn: 1 } },
+		{ seq: 2, time: 20_100, type: "step/start", data: { turn: 1, step: 1 } },
+		{
+			seq: 3,
+			time: 22_500,
+			type: "assistant/message",
+			data: {
+				turn: 1,
+				step: 1,
+				message: { role: "assistant", content: [{ type: "text", text: "Alpha done" }] },
+				stream: [{ type: "reasoning-chunks", time0: 20_500, index: 0, dt: [100], texts: ["hmm", " ok"] }],
+				usage: { inputTokens: 100, outputTokens: 200, totalTokens: 300 }
+			}
+		}
+	];
+	const alphaAgent = {
+		id: "spd-alpha",
+		status: "idle",
+		ctx: alphaScope.ctx,
+		session: { id: "spd-alpha", inheritedEventCount: 1, snapshotEvents: () => alphaEvents }
+	};
+	const betaAgent = {
+		id: "spd-beta",
+		status: "running",
+		ctx: betaScope.ctx,
+		session: { id: "spd-beta", inheritedEventCount: 0, snapshotEvents: () => [] }
+	};
+	const dispAlpha = spdTel.observeAgent({ rootSessionId: "spd-root" }, "alpha", alphaAgent);
+	const dispBeta = spdTel.observeAgent({ rootSessionId: "spd-root" }, "beta", betaAgent);
+
+	const alphaLive1 = spdTel.getMemberLive("spd-alpha", "waiting");
+	assert.equal(alphaLive1.speed.tps, 100, "alpha hydrated exact own speed (200 tok / 2s = 100 t/s), ignoring inherited parent event");
+	assert.equal(alphaLive1.speed.estimated, false);
+	assert.equal(alphaLive1.speed.lastStepTps, 100);
+
+	// Alpha step 2 via live session events with in-step assistant/attempt retry preserving firstTokenTime:
+	// step 2: first token at 30_000 (from retry attempt), message at 34_000 (4s), 600 output tok => lastStepTps = 150, avg = 800 / 6s = 133 t/s
+	spdCtx.emit("session/event", alphaAgent.session, { seq: 4, time: 29_500, type: "step/start", data: { turn: 1, step: 2 } });
+	spdCtx.emit("session/event", alphaAgent.session, {
+		seq: 5,
+		time: 31_000,
+		type: "assistant/attempt",
+		data: {
+			turn: 1,
+			step: 2,
+			stream: [{ type: "text-chunks", time0: 30_000, index: 0, dt: [], texts: ["partial"] }]
+		}
+	});
+	spdCtx.emit("session/event", alphaAgent.session, {
+		seq: 6,
+		time: 34_000,
+		type: "assistant/message",
+		data: {
+			turn: 1,
+			step: 2,
+			message: { role: "assistant", content: [{ type: "text", text: "Alpha step 2" }] },
+			stream: [{ type: "text-chunks", time0: 32_000, index: 0, dt: [], texts: ["Alpha step 2"] }],
+			usage: { inputTokens: 100, outputTokens: 600, totalTokens: 700 }
+		}
+	});
+	const alphaLive2 = spdTel.getMemberLive("spd-alpha", "waiting");
+	assert.equal(alphaLive2.speed.tps, 133, "alpha cumulative avg speed updates cleanly (800 tok / 6s = 133 t/s)");
+	assert.equal(alphaLive2.speed.lastStepTps, 150, "alpha lastStepTps reflects retry-preserved first-token decode window");
+
+	// Beta: streaming Step 1 with provider live usage chunk (50 output tokens over 1s => ~50 exact live t/s)
+	const nowMs = Date.now();
+	betaScope.ctx.emit("agent/assistant-stream", { frame: { type: "start", turn: 1, step: 1 } });
+	betaScope.ctx.emit("agent/assistant-stream", {
+		frame: { type: "chunk", time: nowMs - 1000, chunk: { type: "reasoning-delta", index: 0, text: "Analyzing beta task..." } }
+	});
+	betaScope.ctx.emit("agent/assistant-stream", {
+		frame: { type: "chunk", time: nowMs, chunk: { type: "usage", usage: { inputTokens: 50, outputTokens: 50 } } }
+	});
+	const betaLive = spdTel.getMemberLive("spd-beta", "working");
+	assert.ok(betaLive.speed.tps >= 40 && betaLive.speed.tps <= 60, `beta reports independent live speed (~50 t/s, got ${betaLive.speed.tps})`);
+	assert.equal(betaLive.speed.estimated, false, "live provider usage chunk is exact (not estimated)");
+	assert.equal(spdTel.getMemberLive("spd-alpha", "waiting").speed.tps, 133, "beta streaming does not affect alpha speed");
+
+	// Transcript per-message tps & formatStatusText speed output
+	const spdTxItems = buildTranscriptFromEvents(alphaEvents.slice(1));
+	assert.equal(spdTxItems.find((i) => i.kind === "assistant")?.tps, 100, "buildTranscriptFromEvents computes per-reply tps");
+	const statusOut = formatStatusText({
+		title: "Speed Test",
+		active: true,
+		monitorEnabled: true,
+		board: [],
+		channels: [{ name: "main" }],
+		members: [
+			{ name: "alpha", status: "waiting", provider: "newapi", model: "ds", workspaceMode: "inherit", helpers: [], live: alphaLive2 },
+			{ name: "beta", status: "working", provider: "newapi", model: "ds", workspaceMode: "inherit", helpers: [], live: betaLive }
+		]
+	});
+	assert.ok(statusOut.includes("133 t/s"), "formatStatusText includes alpha speed");
+	assert.ok(statusOut.includes(`${betaLive.speed.tps} t/s`), "formatStatusText includes beta speed");
+
+	dispAlpha();
+	dispBeta();
+	spdTel.dispose();
+	console.log("PASS 8: per-agent output speed (t/s) tracking, DSH stream decoding, fork isolation, transcript tps & UI rendering verified");
 } finally {
 	if (originalDshHome === undefined) delete process.env.DSH_HOME;
 	else process.env.DSH_HOME = originalDshHome;
